@@ -1,124 +1,83 @@
-
-// AUTH ROUTES — Login, Register, Get current user
-// public routes hain (register/login pe auth middleware nahi lagta)
-// /me route protected hai — token needed
-
+// AUTH ROUTES — register, login, and "who am I".
+//
+// register and login are public; /me needs a valid token.
+// Input is checked by Zod before the handler runs, both are rate limited,
+// and failures go through the shared error handler.
 
 const express = require('express');
-const bcrypt = require('bcryptjs');               // Password hashing — plain text mein save nahi karte
-const jwt = require('jsonwebtoken');              // JWT tokens banane ke liye
-const { PrismaClient } = require('@prisma/client'); // talk to Database 
-const auth = require('../middleware/auth');         // Protected routes ke liye middleware
+const bcrypt = require('bcryptjs');
+const jwt = require('jsonwebtoken');
+const { PrismaClient } = require('@prisma/client');
+const auth = require('../middleware/auth');
+const validate = require('../middleware/validate');
+const { ApiError } = require('../lib/errors');
+const { loginLimiter, registerLimiter } = require('../middleware/rateLimit');
+const { registerSchema, loginSchema } = require('../schemas/auth');
 
-const router = express.Router();  // Mini Express app — yeh /api/auth ke neeche mount hoga
-const prisma = new PrismaClient(); // Database connection
+const router = express.Router();
+const prisma = new PrismaClient();
 
+const BCRYPT_ROUNDS = 10;
+const TOKEN_TTL = '24h';
 
-// REGISTER
-// POST /api/auth/register
-// Body: { name, email, password, role }
-router.post('/register', async (req, res) => {
-  // req.body se data nikalo (express.json() middleware ne JSON parse karke yahan daala hai)
-
-  const { name, email, password, role } = req.body;
-
-  try {
-    // Step 1: Pehle check karo ki yeh email already registered toh nahi hai
-    // findUnique = ek hi record dhundho (email @unique hai schema mein)
-    const existingUser = await prisma.user.findUnique({ where: { email } });
-    if (existingUser) {
-      return res.status(400).json({ error: 'Email already in use' });
-      // 400 = Bad Request = "Tera input galat hai"
-    }
-
-    // Step 2: Password ko hash karo
-    // "admin123" → "$2a$10$N9qo8uLOickgx2ZMRZoMy..." (irreversible!)
-    // 10 = salt rounds — zyada rounds = zyada secure but slow
-    // Hash one-way hai , paper shredder jaisa. wapas nahi aa sakta
-    const passwordHash = await bcrypt.hash(password, 10);
-
-    // Step 3: User ko database mein save karo
-    // prisma.user.create() internally yeh SQL chalata hai:
-    // INSERT INTO "User" (name, email, "passwordHash", role) VALUES (...)
-    const user = await prisma.user.create({
-      data: { name, email, passwordHash, role }
-    });
-
-    // If registering as a PATIENT, auto-create their Patient profile
-    if (role === 'PATIENT') {
-      await prisma.patient.create({
-        data: { userId: user.id }
-      });
-    }
-
-    // Step 4: Response bhejo — password hash KABHI mat bhejo response mein!
-    // 201 = Created = "Naya resource successfully created"
-    res.status(201).json({ message: 'Registration successful', user: { id: user.id, name: user.name, role: user.role } });
-  } catch (error) {
-     
-    res.status(500).json({ error: 'Something went wrong' });
+function signToken(user) {
+  if (!process.env.JWT_SECRET) {
+    // Fail loudly rather than signing with undefined, which would make every
+    // token verifiable by anyone.
+    throw new Error('JWT_SECRET is not set. Copy .env.example to .env and fill it in.');
   }
+  return jwt.sign({ id: user.id, name: user.name, role: user.role }, process.env.JWT_SECRET, {
+    expiresIn: TOKEN_TTL,
+  });
+}
+
+// POST /api/auth/register -> 201
+// Creates a PATIENT account and its patient profile. Role is forced to
+// PATIENT by the schema; admins and doctors are created via POST /api/doctors.
+router.post('/register', registerLimiter, validate(registerSchema), async (req, res) => {
+  const { name, email, password } = req.body;
+
+  const existing = await prisma.user.findUnique({ where: { email } });
+  if (existing) throw ApiError.conflict('That email is already registered');
+
+  const passwordHash = await bcrypt.hash(password, BCRYPT_ROUNDS);
+
+  // One transaction: a user without their patient profile would break booking.
+  const user = await prisma.$transaction(async (tx) => {
+    const created = await tx.user.create({
+      data: { name, email, passwordHash, role: 'PATIENT' },
+    });
+    await tx.patient.create({ data: { userId: created.id } });
+    return created;
+  });
+
+  res.status(201).json({
+    message: 'Registration successful',
+    user: { id: user.id, name: user.name, role: user.role },
+  });
 });
 
-
-// LOGIN — Email + password se JWT token lo
-// POST /api/auth/login
-// Body: { email, password }
-
-router.post('/login', async (req, res) => {
+// POST /api/auth/login -> 200 with a token
+// The same 401 for an unknown email and a wrong password, so the response
+// never reveals which emails exist.
+router.post('/login', loginLimiter, validate(loginSchema), async (req, res) => {
   const { email, password } = req.body;
 
-  try {
-    // Step 1: Email se user dhundho
-    const user = await prisma.user.findUnique({ where: { email } });
-    if (!user) {
-      return res.status(400).json({ error: 'Invalid email or password' });
-      // SECURITY: dont say "Email not found" and give out clues to attackers
-      
-    }
+  const user = await prisma.user.findUnique({ where: { email } });
+  const passwordOk = user ? await bcrypt.compare(password, user.passwordHash) : false;
 
-    // Step 2: Password compare karo
-    // bcrypt.compare() kya karta hai:
-    // 1. Plain password ("admin123") ko hash karta hai same method se
-    // 2. Naye hash ko stored hash se compare karta hai
-    // 3. Match → true, No match → false
-    // Yeh password ko "unhash" NAHI karta — sirf compare karta hai
-    const isMatch = await bcrypt.compare(password, user.passwordHash);
-    if (!isMatch) {
-      return res.status(400).json({ error: 'Invalid email or password' });
-      
-    }
-
-    // Step 3: JWT token banao
-    // jwt.sign(payload, secret, options)
-    // payload = yeh data token ke andar store hoga (readable hai, encrypted nahi!)
-    // secret = server ka private key — isse signature banta hai
-    // expiresIn = 24 ghante baad token expire ho jayega
-    const token = jwt.sign(
-      { id: user.id, name: user.name, role: user.role },
-      process.env.JWT_SECRET,
-      { expiresIn: '24h' }
-    );
-
-    // Token aur user info bhejo — frontend isko store karega
-    // Har future request mein yeh token Authorization header mein bhejega
-    res.json({ token, user: { id: user.id, name: user.name, role: user.role } });
-  } catch (error) {
-    res.status(500).json({ error: 'Something went wrong' });
+  if (!user || !passwordOk) {
+    throw new ApiError(401, 'INVALID_CREDENTIALS', 'Invalid email or password');
   }
+
+  res.json({
+    token: signToken(user),
+    user: { id: user.id, name: user.name, role: user.role },
+  });
 });
 
-
-// GET ME — "who am i?" (Protected route)
-// GET /api/auth/me
-// Headers: Authorization: Bearer <token>
-
+// GET /api/auth/me -> 200, the user inside the current token
 router.get('/me', auth, (req, res) => {
-  // auth middleware pehle chalta hai:
-  //   1. Token verify karta hai
-  //   2. req.user mein decoded data daalta hai
-  // Agar yahan tak pahunche toh matlab token valid hai
-  // Bas req.user return kar do — frontend ko user ki info mil jayegi
   res.json({ user: req.user });
 });
 

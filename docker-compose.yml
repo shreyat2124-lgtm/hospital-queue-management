@@ -1,0 +1,46 @@
+# One command brings up the whole backend: `docker compose up --build`
+#
+# Postgres starts first. The backend waits until Postgres reports healthy,
+# then runs migrations and starts. No more "it works on my machine".
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-cura}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-cura_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-hospital_queue}
+    ports:
+      - "5432:5432"
+    volumes:
+      # Named volume, so the data survives `docker compose down`.
+      - cura_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-cura} -d ${POSTGRES_DB:-hospital_queue}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build:
+      context: ./backend
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-cura}:${POSTGRES_PASSWORD:-cura_dev_password}@db:5432/${POSTGRES_DB:-hospital_queue}
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set. Copy .env.docker.example to .env}
+      PORT: 3000
+      FRONTEND_URL: ${FRONTEND_URL:-http://localhost:5173}
+      ACUITY_URL: ${ACUITY_URL:-http://acuity:8000}
+      INNGEST_EVENT_KEY: ${INNGEST_EVENT_KEY:-}
+      INNGEST_SIGNING_KEY: ${INNGEST_SIGNING_KEY:-}
+    ports:
+      - "3000:3000"
+    depends_on:
+      db:
+        # Not just "started" — wait until Postgres answers pg_isready.
+        condition: service_healthy
+    # Apply migrations before serving, so a fresh database is always correct.
+    command: sh -c "npx prisma migrate deploy && node src/server.js"
+    restart: unless-stopped
+
+volumes:
+  cura_pgdata:

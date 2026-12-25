@@ -20,6 +20,11 @@ const tokenRoutes = require('./routes/tokens');           // Token book karna (p
 const queueRoutes = require('./routes/queues');           // Queue manage karna (doctor calls next patient)
 const patientRoutes = require('./routes/patients');       // Patient apne tokens dekh sakta hai
 const analyticsRoutes = require('./routes/analytics');     // Analytics aur trends dekhne ke liye
+const reportRoutes = require('./routes/reports');          // PDF reports (A8)
+const { errorHandler, notFoundHandler } = require('./middleware/errorHandler'); // Central error handling
+const { serve: serveInngest } = require('inngest/express'); // Background jobs (A9)
+const { inngest } = require('./inngest/client');
+const { functions: inngestFunctions } = require('./inngest/functions');
 
 // ============================================
 // SERVER SETUP
@@ -41,6 +46,9 @@ const io = new Server(server, {
 // app.set('key', value) — Express ka built-in storage hai
 // Routes mein req.app.get('io') se access karenge
 app.set('io', io);
+// Background jobs run outside a request, so they have no `req` to read `io`
+// from. This is the one handle they use to push Socket.io events.
+global.__curaIo = io;
 
 // Jab koi client (browser) Socket.io se connect karta hai
 io.on('connection', (socket) => {
@@ -72,12 +80,49 @@ app.use('/api/tokens', tokenRoutes);           // /api/tokens/book, /api/tokens/
 app.use('/api/queues', queueRoutes);           // /api/queues/call-next, /api/queues/complete, etc.
 app.use('/api/patients', patientRoutes);       // /api/patients/my-tokens, /api/patients/profile
 app.use('/api/analytics', analyticsRoutes);     // /api/analytics/daily, /api/analytics/trends
+app.use('/api/reports', reportRoutes);          // /api/reports/daily.pdf
 
-// Health check — server alive hai ya nahi check karne ke liye
-// Production mein monitoring tools isse har 30 seconds ping karte hain
-app.get('/api/health', (req, res) => {
-  res.json({ status: 'ok', message: 'Hospital Queue API is running!' });
+// Inngest's own endpoint. The Inngest dev server (npx inngest-cli dev) and the
+// cloud both talk to the app through this one URL.
+app.use('/api/inngest', serveInngest({ client: inngest, functions: inngestFunctions }));
+
+// ============================================
+// HEALTH CHECK — must tell the truth, not just "the process is alive".
+// The old version returned ok even when PostgreSQL was completely down, so a
+// monitoring tool saw green while every booking was failing.
+// Now it runs one trivial query. DB down -> 503, and Docker/Kubernetes can
+// stop sending traffic here.
+// ============================================
+const { PrismaClient } = require('@prisma/client');
+const healthPrisma = new PrismaClient();
+
+app.get('/api/health', async (req, res) => {
+  const startedAt = Date.now();
+  try {
+    await healthPrisma.$queryRaw`SELECT 1`;
+    res.json({
+      status: 'ok',
+      database: 'up',
+      dbLatencyMs: Date.now() - startedAt,
+      uptimeSeconds: Math.round(process.uptime()),
+    });
+  } catch (error) {
+    console.error('Health check failed:', error.message);
+    res.status(503).json({
+      status: 'error',
+      database: 'down',
+      message: 'Database is unreachable',
+    });
+  }
 });
+
+// ============================================
+// ERROR HANDLING — these two go LAST, after every route.
+// notFoundHandler catches unknown URLs, errorHandler turns anything thrown
+// in a route into the shared { error: { code, message } } response.
+// ============================================
+app.use(notFoundHandler);
+app.use(errorHandler);
 
 // ============================================
 // SERVER START — Ab server ko chalu karo!

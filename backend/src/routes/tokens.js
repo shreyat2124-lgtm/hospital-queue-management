@@ -9,6 +9,7 @@ const { PrismaClient } = require('@prisma/client');
 const auth = require('../middleware/auth');
 const roleCheck = require('../middleware/roleCheck');
 const { generateToken } = require('../services/tokenservice');
+const { inngest } = require('../inngest/client');
 // ↑ Business logic alag file mein hai — route file clean rahti hai
 
 const router = express.Router();
@@ -64,7 +65,20 @@ router.post('/book', auth, roleCheck(['PATIENT']), async (req, res) => {
     const io = req.app.get('io');
     io.emit('queue-update', { doctorId, event: 'token-booked', tokenNumber: token.tokenNumber });
 
-    // Step 5: Patient ko response do — sab kuch batao
+    // Step 5 (A9): hand the AI triage to a background job and return NOW.
+    // The patient should not wait for a Gemini round trip. When the job
+    // finishes it updates the token and pushes a 'triage-complete' event.
+    // If Inngest itself is unreachable, booking still succeeds.
+    try {
+      await inngest.send({
+        name: 'token/booked',
+        data: { tokenId: token.id, symptoms, doctorId },
+      });
+    } catch (err) {
+      console.error('Could not queue triage job:', err.message);
+    }
+
+    // Step 6: Patient ko response do — sab kuch batao
     res.status(201).json({
       message: 'Token booked successfully',
       tokenNumber: token.tokenNumber,
@@ -72,7 +86,8 @@ router.post('/book', auth, roleCheck(['PATIENT']), async (req, res) => {
       position: token.position,
       doctor: doctor.User.name,
       department: doctor.Department.name,
-      status: token.status
+      status: token.status,
+      triage: 'pending'
     });
   } catch (error) {
     console.log(error); // Terminal mein actual error print karo (debugging ke liye)

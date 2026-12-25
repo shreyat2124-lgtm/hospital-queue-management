@@ -74,9 +74,23 @@ model Token {
   completedAt               DateTime?
   queueDate                 DateTime
 
+  // AI triage (A6). Filled in by the background job, not at booking time.
+  aiPriority                Priority?
+  aiReasoning               String?
+  aiCounterfactual          String?
+  // True when the AI could not be reached or returned something unusable,
+  // so a human has to set the priority.
+  needsManualTriage         Boolean     @default(false)
+
   Patient    Patient    @relation(fields: [patientId], references: [id])
   Doctor     Doctor     @relation(fields: [doctorId], references: [id])
   Department Department @relation(fields: [departmentId], references: [id])
+
+  // One token number per doctor per day. This is what actually stops two
+  // concurrent bookings from claiming the same number.
+  @@unique([doctorId, queueDate, tokenNumber])
+  // The call-next and queue-status queries filter on exactly these three.
+  @@index([doctorId, queueDate, status])
 }
 
 // These are our specific choices (Enums)

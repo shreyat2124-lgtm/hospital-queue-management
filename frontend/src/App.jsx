@@ -8,6 +8,7 @@ import QueueDashboard from './components/QueueDashboard'
 import DoctorDashboard from './components/DoctorDashboard'
 import AdminDashboard from './components/AdminDashboard'
 import BookingScreen from './components/BookingScreen'
+import TriageFlow from './components/TriageFlow'
 
 function App() {
   return (
@@ -38,6 +39,12 @@ function App() {
             <Route path="/book-appointment" element={
               <PrivateRoute roles={['PATIENT']}>
                 <BookingScreen />
+              </PrivateRoute>
+            } />
+            {/* A7: the AI triage pipeline as a React Flow canvas */}
+            <Route path="/triage-flow" element={
+              <PrivateRoute roles={['PATIENT']}>
+                <TriageFlow />
               </PrivateRoute>
             } />
           </Routes>

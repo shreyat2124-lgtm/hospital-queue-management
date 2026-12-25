@@ -1,8 +1,14 @@
 # Dependencies
 node_modules/
 
-# Environment variables
+# Environment variables — never commit real secrets
 .env
+.env.*
+!.env.example
+!.env.docker.example
+
+# Prisma generated client
+/generated/prisma
 
 # Personal study notes (keep local only)
 hospital-queue-roadmap.md
